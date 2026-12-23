@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 #include "adapter_fabric/adapter.hpp"
@@ -33,6 +34,13 @@ struct AdapterAuthorityRecord {
   bool active = false;
 };
 
+// The outcome of committing a load.
+struct LoadCommit {
+  bool committed = false;
+  std::string reason;
+  WorkerId superseded;   // the worker whose activation the new instance replaced, if any
+};
+
 // The canonical, coordinator-side registry and authority decision point. It
 // deliberately never holds process-local accelerator state; that is ephemeral
 // and lives on workers. The Fabric decides what is compatible, current, and
@@ -44,7 +52,11 @@ class Fabric {
 
   // --- epochs ---
   CoordinatorEpoch epoch() const noexcept { return epoch_; }
-  CoordinatorEpoch advance_epoch() noexcept { epoch_ = epoch_.next(); return epoch_; }
+  CoordinatorEpoch advance_epoch() noexcept {
+    epoch_ = epoch_.next();
+    retired_attempts_.clear();  // their fences carry an older epoch
+    return epoch_;
+  }
 
   // --- adapters ---
   AdapterDescriptor register_adapter(AdapterDescriptor d);
@@ -67,12 +79,21 @@ class Fabric {
 
   // --- residency / authority ---
   AdapterInstanceId create_instance(AdapterId adapter, WorkerId worker, WorkerBootId boot, DeviceId device, std::uint64_t bytes);
+  // End the load of an instance. When it succeeded the instance becomes the
+  // adapter's ready one; otherwise nothing of it stays, and what was ready or
+  // active before keeps its state.
+  LoadCommit complete_load(AdapterInstanceId inst, bool loaded, std::string reason);
   bool has_instance(AdapterInstanceId inst) const;
+  bool resident_on(AdapterId adapter, WorkerId worker) const;
+  std::vector<WorkerId> holders(AdapterId adapter) const;  // workers with an instance of the adapter
   const AdapterAuthorityRecord* authority_record(AdapterId adapter) const;
   ResidencyRecord* residency(AdapterInstanceId inst);
 
   // Validate a fence as current relative to the fabric's epoch/generations.
   AuthorityCheck check_fence(const AuthorityFence& fence) const;
+
+  // Is the fence's adapter loaded on the fence's worker, boot and device?
+  AuthorityCheck check_resident(const AuthorityFence& fence, bool require_ready) const;
 
   // Bind (or reject) the single authoritative activation. Returns the check.
   AuthorityCheck bind_authority(AdapterId adapter, const AuthorityFence& fence);
@@ -112,6 +133,9 @@ class Fabric {
   const std::vector<InvalidationRecord>& invalidation_log() const noexcept { return invalidation_log_; }
 
  private:
+  AdapterAuthorityRecord loading_record(const ResidencyRecord& rec, ModelRevisionId base) const;
+  void end_activation(AdapterAuthorityRecord& ar, LifecycleState to);
+
   CoordinatorEpoch epoch_;
   AdapterGeneration next_adapter_gen_;
   CompositionGeneration next_composition_gen_;
@@ -124,6 +148,7 @@ class Fabric {
   CapacityAccountant capacity_;
   std::optional<AuthorityFence> active_fence_;
   std::map<std::string, AttemptId> current_attempt_;
+  std::set<std::string> retired_attempts_;  // "<adapter>/<attempt>" of ended activations of this epoch
 };
 
 }  // namespace adapter_fabric

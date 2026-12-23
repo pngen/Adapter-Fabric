@@ -64,11 +64,11 @@ int run_cuda_proof() {
   for (std::size_t i = 0; i < y.size(); ++i) { float e = std::fabs(y[i] - ref[i]); if (e > maxerr) maxerr = e; }
   if (!okc || maxerr > 1e-3f) { std::cerr << "[cuda FAIL] cold kernel mismatch maxerr=" << maxerr << "\n"; return 1; }
   std::cout << "[cuda] cold load: verified against CPU (maxerr=" << maxerr << ")\n";
-  apply_lora(in, up, dn, out, M, N, R, scale);
-  download(out, y.data(), y.size()*sizeof(float));
+  y.assign(y.size(), 0.0f);  // the result of this run, not of the one before
+  okc = apply_lora(in, up, dn, out, M, N, R, scale) && download(out, y.data(), y.size()*sizeof(float));
   maxerr = 0.0f;
   for (std::size_t i = 0; i < y.size(); ++i) { float e = std::fabs(y[i] - ref[i]); if (e > maxerr) maxerr = e; }
-  if (maxerr > 1e-3f) { std::cerr << "[cuda FAIL] warm reuse mismatch\n"; return 1; }
+  if (!okc || maxerr > 1e-3f) { std::cerr << "[cuda FAIL] warm reuse mismatch\n"; return 1; }
   std::cout << "[cuda] warm reuse: executed again without redundant re-upload\n";
   release(in); release(up); release(dn); release(out);
   DeviceBuffer big = allocate(64u * 1024u * 1024u);
@@ -82,13 +82,12 @@ int run_cuda_proof() {
   }
   DeviceBuffer in2 = allocf(x.size()), up2 = allocf(wup.size()), dn2 = allocf(wdown.size()), out2 = allocf(y.size());
   if (!in2.valid() || !up2.valid() || !dn2.valid() || !out2.valid()) { std::cerr << "[cuda FAIL] reallocation failed\n"; return 1; }
-  upload(in2, x.data(), x.size()*sizeof(float)); upload(up2, wup.data(), wup.size()*sizeof(float)); upload(dn2, wdown.data(), wdown.size()*sizeof(float));
-  apply_lora(in2, up2, dn2, out2, M, N, R, scale);
-  download(out2, y.data(), y.size()*sizeof(float));
+  okc = upload(in2, x.data(), x.size()*sizeof(float)) && upload(up2, wup.data(), wup.size()*sizeof(float)) && upload(dn2, wdown.data(), wdown.size()*sizeof(float));
+  okc = okc && apply_lora(in2, up2, dn2, out2, M, N, R, scale) && download(out2, y.data(), y.size()*sizeof(float));
   maxerr = 0.0f;
   for (std::size_t i = 0; i < y.size(); ++i) { float e = std::fabs(y[i] - ref[i]); if (e > maxerr) maxerr = e; }
   release(in2); release(up2); release(dn2); release(out2);
-  if (maxerr > 1e-3f) { std::cerr << "[cuda FAIL] reload mismatch\n"; return 1; }
+  if (!okc || maxerr > 1e-3f) { std::cerr << "[cuda FAIL] reload mismatch\n"; return 1; }
   std::cout << "[cuda] PASS: cold -> kernel -> verify -> warm reuse -> evict -> memory recovery -> reload under new generation\n";
   return 0;
 }

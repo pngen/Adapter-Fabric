@@ -124,6 +124,7 @@ set_target_properties(adapter_fabric PROPERTIES
   VERSION 1.0.0
   SOVERSION 1.0.0)
 
+target_compile_features(adapter_fabric PUBLIC cxx_std_20)
 af_enable_strict_warnings(adapter_fabric)
 
 target_compile_definitions(adapter_fabric PUBLIC

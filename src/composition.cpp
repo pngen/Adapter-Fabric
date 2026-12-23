@@ -81,6 +81,7 @@ Composition CompositionBuilder::build() {
     if (d.memory_bytes != m.memory_bytes) {
       throw Error(ErrorCode::invalid_composition, "member memory accounting mismatch");
     }
+    if (m.memory_bytes > UINT64_MAX - total) throw Error(ErrorCode::integer_overflow, "composition memory overflows");
     total += m.memory_bytes;
     for (const auto& tgt : d.targets) {
       if (!seen_modules.insert(tgt.name).second) {

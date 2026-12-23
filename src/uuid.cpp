@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "adapter_fabric/uuid.hpp"
 #include <cstdio>
+#include <random>
 
 namespace adapter_fabric {
 
@@ -14,6 +15,17 @@ int nibble(char c) noexcept {
   return -1;
 }
 }  // namespace
+
+Uuid Uuid::generate() noexcept {
+  thread_local std::random_device source;
+  Rng rng((static_cast<std::uint64_t>(source()) << 32) | source());
+  Uuid u = generate(rng);
+  // The generator has 64 bits of state; the second half gets its own.
+  Rng second((static_cast<std::uint64_t>(source()) << 32) | source());
+  const Uuid v = generate(second);
+  for (std::size_t i = 8; i < 16; ++i) u.bytes_[i] = v.bytes_[i];
+  return u;
+}
 
 std::string Uuid::str() const {
   char buf[37];

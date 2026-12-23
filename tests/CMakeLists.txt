@@ -41,5 +41,6 @@ if(TARGET af_coordinator AND TARGET af_worker)
   af_enable_strict_warnings(test_multiprocess_regression)
   add_test(NAME test_multiprocess_regression COMMAND test_multiprocess_regression)
   target_compile_definitions(test_multiprocess_regression PRIVATE
-    AF_COORDINATOR_EXE="$<TARGET_FILE:af_coordinator>")
+    AF_COORDINATOR_EXE="$<TARGET_FILE:af_coordinator>"
+    AF_WORKER_EXE="$<TARGET_FILE:af_worker>")
 endif()

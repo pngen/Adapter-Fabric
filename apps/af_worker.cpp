@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <random>
 #include <variant>
 
 using namespace adapter_fabric;
@@ -14,7 +15,8 @@ int main(int argc, char** argv) {
   o.coordinator_host = "127.0.0.1";
   o.coordinator_port = 24000;
   o.name = "worker";
-  o.boot_seed = 1;
+  std::random_device source;  // without --seed every start is a fresh boot
+  o.boot_seed = (static_cast<std::uint64_t>(source()) << 32) | source();
   std::string id_str;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) o.coordinator_port = static_cast<std::uint16_t>(std::atoi(argv[++i]));
@@ -27,6 +29,7 @@ int main(int argc, char** argv) {
   if (!id_str.empty()) {
     auto v = WorkerId::parse(id_str);
     if (auto* id = std::get_if<WorkerId>(&v)) o.id = *id;
+    if (o.id.is_nil()) { std::cerr << "invalid worker id\n"; return 2; }
   } else {
     o.id = WorkerId::generate();
   }

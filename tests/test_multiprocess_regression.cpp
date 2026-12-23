@@ -15,6 +15,7 @@
 #include "adapter_fabric/checksum.hpp"
 #include "adapter_fabric/persistence.hpp"
 #include "adapter_fabric/protocol.hpp"
+#include "adapter_fabric/worker.hpp"
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -489,6 +490,205 @@ AF_TEST_CASE(regression_shutdown_with_open_connections_exits) {
   AF_CHECK(request(ctl, sd).ok);
   c.wait_exit();  // no time limit: a coordinator that never exits hangs here
   AF_CHECK(!c.alive());
+}
+
+namespace {
+
+// A coordinator, a control connection and an adapter.
+struct Service {
+  CoordinatorProcess c;
+  Conn ctl;
+  AdapterDescriptor d;
+  explicit Service(std::uint16_t port) : c(port) {
+    if (!c.connect(ctl)) throw std::runtime_error("no coordinator");
+    d = register_adapter(ctl, "a");
+  }
+  Message ask(MsgType t, const std::string& text, const std::string& text2 = {}) {
+    Message m; m.type = t; m.text = text; m.text2 = text2;
+    return request(ctl, m);
+  }
+  Message ask(MsgType t, const AuthorityFence& f) { return request(ctl, fenced(t, f)); }
+};
+
+int drops(FakeWorker& w) { return w.received(MsgType::wk_deactivate) + w.received(MsgType::wk_invalidate); }
+
+}  // namespace
+
+AF_TEST_CASE(regression_activation_needs_a_ready_instance) {
+  begin_case();
+  Service s(23122);
+  FakeWorker x, y;
+  AF_CHECK(x.register_at(s.c) && y.register_at(s.c));
+  y.serve();
+  const AuthorityFence f = fence_for(s.d, x, 0);
+  // The load fails on the worker.
+  std::thread t([&] { x.reply(x.next(), false, "no memory"); });
+  AF_CHECK(!s.ask(MsgType::ctl_load, f).ok);
+  t.join();
+  x.serve();
+  AF_CHECK(!s.ask(MsgType::ctl_activate, f).ok);
+  AF_CHECK_MSG(x.received(MsgType::wk_activate) == 0, "an adapter that is not loaded is never activated");
+  AF_CHECK(s.ask(MsgType::ctl_load, f).ok);
+  AF_CHECK_MSG(!s.ask(MsgType::ctl_activate, fence_for(s.d, y, 0)).ok, "nor on a worker that does not hold it");
+  AF_CHECK(y.received(MsgType::wk_activate) == 0);
+  AF_CHECK(s.ask(MsgType::ctl_activate, f).ok);
+}
+
+AF_TEST_CASE(regression_commands_go_to_the_fenced_worker) {
+  begin_case();
+  Service s(23123);
+  FakeWorker x, y;
+  AF_CHECK(x.register_at(s.c) && y.register_at(s.c));
+  x.serve(); y.serve();
+  Message m = fenced(MsgType::ctl_load, fence_for(s.d, x, 0));
+  m.text2 = y.id.str();
+  AF_CHECK(!request(s.ctl, m).ok);
+  AF_CHECK_MSG(y.received(MsgType::wk_load) == 0, "a load is not sent to a worker the fence does not name");
+  AF_CHECK(capacity(s.ctl).find("device_memory=0 ") != std::string::npos);
+}
+
+AF_TEST_CASE(regression_failed_reload_keeps_the_activation) {
+  begin_case();
+  Service s(23124);
+  FakeWorker x;
+  AF_CHECK(x.register_at(s.c));
+  const AuthorityFence f = fence_for(s.d, x, 0);
+  std::thread t([&] {
+    x.reply(x.next(), true);               // load
+    x.reply(x.next(), true);               // activate
+    x.reply(x.next(), false, "no memory"); // reload
+  });
+  const Message first = s.ask(MsgType::ctl_load, f);
+  AF_CHECK(first.ok && s.ask(MsgType::ctl_activate, f).ok);
+  AF_CHECK(!s.ask(MsgType::ctl_load, f).ok);
+  t.join();
+  x.serve();
+  const Message ev = s.ask(MsgType::ctl_evict, first.text2, x.id.str());
+  AF_CHECK_MSG(!ev.ok, "the first instance is still the active one");
+  AF_CHECK_MSG(drops(x) == 0, "a refused eviction does not reach the worker");
+  AF_CHECK(capacity(s.ctl).find("device_memory=8192 ") != std::string::npos);
+}
+
+AF_TEST_CASE(regression_pinned_instance_stays_on_the_worker) {
+  begin_case();
+  Service s(23125);
+  FakeWorker x, y;
+  AF_CHECK(x.register_at(s.c) && y.register_at(s.c));
+  x.serve(); y.serve();
+  const Message loaded = s.ask(MsgType::ctl_load, fence_for(s.d, x, 0));
+  AF_CHECK(loaded.ok && s.ask(MsgType::ctl_pin, loaded.text2).ok);
+  AF_CHECK(!s.ask(MsgType::ctl_evict, loaded.text2, x.id.str()).ok);
+  AF_CHECK(drops(x) == 0);
+  AF_CHECK(s.ask(MsgType::ctl_unpin, loaded.text2).ok);
+  AF_CHECK(s.ask(MsgType::ctl_evict, loaded.text2, y.id.str()).ok);
+  AF_CHECK_MSG(x.received(MsgType::wk_invalidate) == 1 && drops(y) == 0, "an eviction goes to the worker that holds the instance");
+}
+
+AF_TEST_CASE(regression_invalidation_reaches_the_holder) {
+  begin_case();
+  Service s(23126);
+  FakeWorker x;
+  AF_CHECK(x.register_at(s.c));
+  x.serve();
+  AF_CHECK(s.ask(MsgType::ctl_load, fence_for(s.d, x, 0)).ok);
+  AF_CHECK(s.ask(MsgType::ctl_invalidate, s.d.id.str()).ok);
+  AF_CHECK_MSG(x.received(MsgType::wk_invalidate) == 1, "the worker that holds the adapter is told");
+  AF_CHECK_MSG(!s.ask(MsgType::ctl_invalidate, AdapterId::generate().str()).ok, "an unknown adapter is not reported invalidated");
+}
+
+AF_TEST_CASE(regression_migration_moves_the_adapter) {
+  begin_case();
+  Service s(23127);
+  FakeWorker x, y, z;
+  AF_CHECK(x.register_at(s.c) && y.register_at(s.c) && z.register_at(s.c));
+  x.serve(); y.serve();
+  const AuthorityFence f = fence_for(s.d, x, 0);
+  AF_CHECK(s.ask(MsgType::ctl_load, f).ok && s.ask(MsgType::ctl_activate, f).ok);
+  // A destination that fails leaves the source as it was.
+  Message m = fenced(MsgType::ctl_migrate, f);
+  m.text2 = z.id.str();
+  std::thread t([&] { z.reply(z.next(), false, "no memory"); });
+  AF_CHECK(!request(s.ctl, m).ok);
+  t.join();
+  AF_CHECK(drops(x) == 0);
+  AF_CHECK(s.ask(MsgType::ctl_activate, f).ok);
+  m.text2 = y.id.str();
+  AF_CHECK(request(s.ctl, m).ok);
+  AF_CHECK_MSG(x.received(MsgType::wk_invalidate) == 1, "the source gives the adapter up");
+  AF_CHECK(capacity(s.ctl).find("device_memory=8192 ") != std::string::npos);
+  AF_CHECK_MSG(!s.ask(MsgType::ctl_activate, fence_for(s.d, x, 0)).ok, "it is not on the source any more");
+  AF_CHECK_MSG(s.ask(MsgType::ctl_activate, fence_for(s.d, y, 0)).ok, "it can be activated on the destination");
+}
+
+AF_TEST_CASE(regression_one_connection_registers_one_worker) {
+  begin_case();
+  Service s(23128);
+  FakeWorker x;
+  AF_CHECK(x.register_at(s.c));
+  Message reg; reg.type = MsgType::wk_register; reg.text = WorkerId::generate().str(); reg.text2 = WorkerBootId::generate().str();
+  x.conn.send(reg);
+  x.conn.half_close_and_drain();
+  const auto st = worker_state(s.ctl, x.id);
+  AF_CHECK_MSG(st && !st->connected, "the first worker does not stay connected after its connection ended");
+  FakeWorker nobody(WorkerId::nil(), WorkerBootId::generate());
+  AF_CHECK(!nobody.register_at(s.c));
+}
+
+AF_TEST_CASE(regression_refused_connection_is_closed) {
+  begin_case();
+  Service s(23129);
+  FakeWorker x;
+  AF_CHECK(x.register_at(s.c));
+  x.conn.send_frame({0x01, 0x02, 0x03});
+  Message m;
+  AF_CHECK_MSG(!x.conn.recv(m), "the worker sees that it is not registered any more");
+}
+
+AF_TEST_CASE(regression_port_belongs_to_one_coordinator) {
+  begin_case();
+  Service s(23130);
+  CoordinatorProcess second(23130);
+  second.wait_exit();  // no time limit: one that shares the port hangs here
+  AF_CHECK(!second.alive());
+}
+
+AF_TEST_CASE(regression_worker_stops_on_request) {
+  begin_case();
+  Service s(23131);
+  WorkerOptions o;
+  o.coordinator_port = 23131; o.id = WorkerId::generate(); o.node = NodeId::generate();
+  WorkerService w(o);
+  AF_CHECK(w.connect_and_register());
+  AF_CHECK(w.registered());
+  std::thread t([&] { w.run(); });
+  Sleep(100);  // until run() waits for a command
+  w.stop();
+  t.join();
+  AF_CHECK(true);
+}
+
+AF_TEST_CASE(regression_processes_have_their_own_identities) {
+  begin_case();
+  Service s(23132);
+  struct Child {
+    HANDLE h = nullptr;
+    explicit Child(std::uint16_t port) {
+      std::string cmd = std::string("\"") + AF_WORKER_EXE + "\" --port " + std::to_string(port);
+      STARTUPINFOA si{}; si.cb = sizeof(si);
+      PROCESS_INFORMATION pi{};
+      if (CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) { h = pi.hProcess; CloseHandle(pi.hThread); }
+    }
+    ~Child() { if (h) { TerminateProcess(h, 0); WaitForSingleObject(h, INFINITE); CloseHandle(h); } }
+  } a(23132), b(23132);
+  auto workers = [&] {
+    Message m; m.type = MsgType::ctl_snapshot;
+    return deserialize_snapshot(request(s.ctl, m).payload).workers;
+  };
+  // Two workers started without an id are two workers.
+  while (workers().size() < 2 && WaitForSingleObject(a.h, 0) == WAIT_TIMEOUT && WaitForSingleObject(b.h, 0) == WAIT_TIMEOUT) Sleep(10);
+  const auto ws = workers();
+  AF_CHECK(ws.size() == 2);
+  if (ws.size() == 2) AF_CHECK(ws[0].boot != ws[1].boot && ws[0].node != ws[1].node);
 }
 
 // `--only <case>` runs one case by itself.

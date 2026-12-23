@@ -5,6 +5,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -40,13 +41,22 @@ class CoordinatorServer {
   void accept_loop();
   void handle_connection(std::shared_ptr<TcpSocket> conn);
   Message forward_to_worker(std::uint64_t req_id, const std::string& worker_id, const Message& fwd);
+  // Load a new instance on a worker (wk_load or wk_migrate) and commit it.
+  Message load_instance(const AuthorityFence& fence, const WorkerRecord& dest, DeviceId device, MsgType type, AdapterInstanceId& inst);
+  // Tell the worker of an evicted instance to drop it, then return its capacity.
+  void drop_on_worker(const ResidencyRecord& rec);
 
   struct WorkerSlot {
     std::shared_ptr<TcpSocket> sock;
     WorkerId id;
     WorkerBootId boot;
     std::string address;
-    bool connected = false;
+    std::atomic<bool> connected{false};
+  };
+
+  struct ConnThread {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> done;
   };
 
   struct Pending {
@@ -62,7 +72,7 @@ class CoordinatorServer {
   std::uint16_t port_;
   std::atomic<bool> running_{false};
   std::thread accept_thread_;
-  std::vector<std::thread> conn_threads_;
+  std::list<ConnThread> conn_threads_;
 
   Fabric fabric_;
   std::map<std::string, std::shared_ptr<WorkerSlot>> workers_;

@@ -2,6 +2,7 @@
 // Copyright 2026 Summon Software Labs.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -34,7 +35,7 @@ class WorkerService {
 
   bool connect_and_register();
   void run();          // blocking loop until coordinator disconnect / stop
-  void stop() noexcept { stop_ = true; }
+  void stop() noexcept;
 
   WorkerBootId boot() const noexcept { return boot_; }
   bool registered() const noexcept { return registered_; }
@@ -50,7 +51,7 @@ class WorkerService {
   WorkerBootId boot_;
   TcpSocket sock_;
   bool registered_ = false;
-  bool stop_ = false;
+  std::atomic<bool> stop_{false};
 };
 
 }  // namespace adapter_fabric

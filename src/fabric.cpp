@@ -2,6 +2,7 @@
 // Copyright 2026 Summon Software Labs.
 // SPDX-License-Identifier: Apache-2.0
 #include "adapter_fabric/fabric.hpp"
+#include <algorithm>
 
 namespace adapter_fabric {
 
@@ -40,6 +41,9 @@ AdapterDescriptor Fabric::register_adapter(AdapterDescriptor d) {
   if (d.base_model_revision.is_nil()) throw Error(ErrorCode::invalid_identity, "base model revision id is nil");
   if (d.artifact_digest.empty()) throw Error(ErrorCode::invalid_argument, "adapter has no artifact digest");
   if (d.memory_bytes == 0) throw Error(ErrorCode::invalid_argument, "adapter declares zero memory footprint");
+  if (d.format_version == 0) throw Error(ErrorCode::invalid_argument, "adapter has no format version");
+  // What is loaded or active of the generation before this one is stale.
+  if (has_adapter(d.id)) invalidate(d.id, InvalidationTrigger::adapter_revision_change, "a new generation was registered");
   d.generation = next_adapter_gen_;
   next_adapter_gen_ = next_adapter_gen_.next();
   adapters_[d.id.str()] = d;
@@ -103,6 +107,7 @@ std::vector<WorkerRecord> Fabric::workers() const {
 AdapterInstanceId Fabric::create_instance(AdapterId adapter_id, WorkerId worker, WorkerBootId boot, DeviceId device, std::uint64_t bytes) {
   const AdapterDescriptor* d = adapter(adapter_id);
   if (!d) throw Error(ErrorCode::not_found, "unknown adapter");
+  if (d->validation != ValidationState::valid) throw Error(ErrorCode::precondition_error, "adapter artifact is not validated");
   AdapterInstanceId inst = AdapterInstanceId::generate();
   ResidencyRecord rec;
   rec.instance = inst;
@@ -116,20 +121,73 @@ AdapterInstanceId Fabric::create_instance(AdapterId adapter_id, WorkerId worker,
   rec.epoch = epoch_;
   rec.device = device;
   residencies_[inst.str()] = rec;
+  // What is ready or active stays authoritative until the new instance is
+  // committed by complete_load().
+  const auto cur = authority_.find(adapter_id.str());
+  if (cur == authority_.end() || !has_instance(cur->second.instance) ||
+      (!cur->second.has_authority && cur->second.lifecycle.state() != LifecycleState::ready)) {
+    authority_[adapter_id.str()] = loading_record(rec, d->base_model_revision);
+  }
+  return inst;
+}
+
+AdapterAuthorityRecord Fabric::loading_record(const ResidencyRecord& rec, ModelRevisionId base) const {
   AdapterAuthorityRecord ar;
-  ar.adapter = adapter_id;
-  ar.instance = inst;
+  ar.adapter = rec.adapter_id;
+  ar.instance = rec.instance;
   ar.lifecycle = Lifecycle(LifecycleState::loading);
-  ar.residency_generation = ResidencyGeneration{1};
-  ar.fence = AuthorityFence{};
-  ar.fence.adapter = adapter_id; ar.fence.epoch = epoch_;
-  ar.fence.adapter_generation = d->generation; ar.fence.base_model_revision = d->base_model_revision;
-  ar.fence.worker = worker; ar.fence.boot = boot; ar.fence.device = device;
-  ar.fence.residency_generation = ResidencyGeneration{1};
+  ar.residency_generation = rec.residency_generation;
+  ar.fence.adapter = rec.adapter_id; ar.fence.epoch = rec.epoch;
+  ar.fence.adapter_generation = rec.adapter_generation; ar.fence.base_model_revision = base;
+  ar.fence.worker = rec.worker; ar.fence.boot = rec.boot; ar.fence.device = rec.device;
+  ar.fence.residency_generation = rec.residency_generation;
   ar.fence.composition_generation = CompositionGeneration{1};
   ar.fence.artifact_generation = ArtifactGeneration{1};
-  authority_[adapter_id.str()] = ar;
-  return inst;
+  return ar;
+}
+
+LoadCommit Fabric::complete_load(AdapterInstanceId inst, bool loaded, std::string reason) {
+  LoadCommit out;
+  auto it = residencies_.find(inst.str());
+  if (it == residencies_.end()) { out.reason = "instance evicted while loading"; return out; }
+  ResidencyRecord& rec = it->second;
+  const WorkerRecord* w = worker(rec.worker);
+  if (loaded && rec.stale) { loaded = false; reason = "adapter invalidated while loading"; }
+  if (loaded && (!w || !w->connected || w->boot != rec.boot)) { loaded = false; reason = "worker lost while loading"; }
+  auto cur = authority_.find(rec.adapter_id.str());
+  if (!loaded) {
+    // Nothing of a failed load stays; an instance that was ready before does.
+    if (cur != authority_.end() && cur->second.instance == inst) authority_.erase(cur);
+    release_capacity(rec);
+    residencies_.erase(it);
+    out.reason = std::move(reason);
+    return out;
+  }
+  rec.ready = true;
+  if (cur != authority_.end() && cur->second.has_authority) {
+    out.superseded = cur->second.fence.worker;
+    end_activation(cur->second, LifecycleState::ready);
+  }
+  AdapterAuthorityRecord ar = loading_record(rec, adapter(rec.adapter_id)->base_model_revision);
+  ar.lifecycle.set_state(LifecycleState::ready);
+  authority_[rec.adapter_id.str()] = ar;
+  out.committed = true;
+  out.reason = "loaded";
+  return out;
+}
+
+bool Fabric::resident_on(AdapterId adapter, WorkerId worker) const {
+  for (const auto& kv : residencies_)
+    if (kv.second.adapter_id == adapter && kv.second.worker == worker) return true;
+  return false;
+}
+
+std::vector<WorkerId> Fabric::holders(AdapterId adapter) const {
+  std::vector<WorkerId> out;
+  for (const auto& kv : residencies_)
+    if (kv.second.adapter_id == adapter && std::find(out.begin(), out.end(), kv.second.worker) == out.end())
+      out.push_back(kv.second.worker);
+  return out;
 }
 
 bool Fabric::has_instance(AdapterInstanceId inst) const { return residencies_.find(inst.str()) != residencies_.end(); }
@@ -154,11 +212,28 @@ AuthorityCheck Fabric::check_fence(const AuthorityFence& fence) const {
   if (fence.worker.is_nil() || fence.boot.is_nil() || fence.attempt.is_nil())
     return AuthorityCheck{AuthorityVerdict::unknown, "incomplete fence"};
   if (fence.boot != w->boot) return AuthorityCheck{AuthorityVerdict::stale_boot, "worker boot mismatch"};
+  if (!fence.node.is_nil() && !w->node.is_nil() && fence.node != w->node)
+    return AuthorityCheck{AuthorityVerdict::stale_worker, "node mismatch"};
+  if (retired_attempts_.count(fence.adapter.str() + "/" + fence.attempt.str()) != 0)
+    return AuthorityCheck{AuthorityVerdict::stale_attempt, "the attempt's activation has ended"};
   auto ai = current_attempt_.find(fence.adapter.str());
   if (ai != current_attempt_.end() && ai->second != fence.attempt) return AuthorityCheck{AuthorityVerdict::stale_attempt, "attempt mismatch"};
   const AdapterAuthorityRecord* ar = authority_record(fence.adapter);
   const ResidencyGeneration rgen = ar ? ar->fence.residency_generation : ResidencyGeneration{1};
-  const CompositionGeneration cgen = ar ? ar->fence.composition_generation : CompositionGeneration{1};
+  CompositionGeneration cgen{1};
+  if (!fence.composition.is_nil()) {
+    const Composition* c = composition(fence.composition);
+    if (!c) return AuthorityCheck{AuthorityVerdict::stale_composition_generation, "unknown composition"};
+    bool member = false;
+    for (const auto& m : c->members) {
+      const AdapterDescriptor* md = adapter(m.adapter_id);
+      if (!md || md->generation != m.generation)
+        return AuthorityCheck{AuthorityVerdict::stale_composition_generation, "the composition has a stale member"};
+      if (m.adapter_id == fence.adapter) member = true;
+    }
+    if (!member) return AuthorityCheck{AuthorityVerdict::stale_composition_generation, "adapter is not a member of the composition"};
+    cgen = c->generation;
+  }
   const ArtifactGeneration agen = ar ? ar->fence.artifact_generation : ArtifactGeneration{1};
   if (fence.residency_generation != rgen) return AuthorityCheck{AuthorityVerdict::stale_residency_generation, "residency generation mismatch"};
   if (fence.composition_generation != cgen) return AuthorityCheck{AuthorityVerdict::stale_composition_generation, "composition generation mismatch"};
@@ -166,7 +241,25 @@ AuthorityCheck Fabric::check_fence(const AuthorityFence& fence) const {
   return AuthorityCheck{AuthorityVerdict::authorized, "fence current"};
 }
 
+AuthorityCheck Fabric::check_resident(const AuthorityFence& fence, bool require_ready) const {
+  const AdapterAuthorityRecord* ar = authority_record(fence.adapter);
+  const auto it = ar ? residencies_.find(ar->instance.str()) : residencies_.end();
+  if (it == residencies_.end()) return AuthorityCheck{AuthorityVerdict::unknown, "adapter is not loaded"};
+  const ResidencyRecord& r = it->second;
+  if (r.stale || ar->lifecycle.state() == LifecycleState::invalidated)
+    return AuthorityCheck{AuthorityVerdict::stale_residency_generation, "activation invalidated; reload required"};
+  if (r.adapter_generation != fence.adapter_generation)
+    return AuthorityCheck{AuthorityVerdict::stale_adapter_generation, "another adapter generation is loaded"};
+  if (r.worker != fence.worker) return AuthorityCheck{AuthorityVerdict::stale_worker, "adapter is loaded on another worker"};
+  if (r.boot != fence.boot) return AuthorityCheck{AuthorityVerdict::stale_boot, "adapter was loaded under another worker boot"};
+  if (!r.device.is_nil() && r.device != fence.device)
+    return AuthorityCheck{AuthorityVerdict::stale_worker, "adapter is loaded on another device"};
+  if (require_ready && !r.ready) return AuthorityCheck{AuthorityVerdict::unknown, "adapter is not ready"};
+  return AuthorityCheck{AuthorityVerdict::authorized, "resident"};
+}
+
 AuthorityCheck Fabric::bind_authority(AdapterId id, const AuthorityFence& fence) {
+  if (fence.adapter != id) return AuthorityCheck{AuthorityVerdict::unknown, "fence names another adapter"};
   AuthorityCheck check = check_fence(fence);
   if (!check.authorized()) return check;
   if (active_fence_ && active_fence_->adapter != id) {
@@ -174,9 +267,9 @@ AuthorityCheck Fabric::bind_authority(AdapterId id, const AuthorityFence& fence)
   }
   auto it = authority_.find(id.str());
   if (it == authority_.end()) throw Error(ErrorCode::not_found, "no authority record for adapter");
-  // An invalidated activation is not bound again until the adapter is reloaded.
-  if (it->second.lifecycle.state() == LifecycleState::invalidated)
-    return AuthorityCheck{AuthorityVerdict::stale_residency_generation, "activation invalidated; reload required"};
+  // Authority is only given to what is loaded where the fence says, and an
+  // invalidated activation is not bound again until the adapter is reloaded.
+  if (AuthorityCheck resident = check_resident(fence, false); !resident.authorized()) return resident;
   it->second.fence = fence;
   it->second.has_authority = true;
   it->second.active = true;
@@ -192,23 +285,29 @@ AuthorityCheck Fabric::reuse_safe(const AuthorityFence& fence) const {
   if (!check.authorized()) return check;
   const AdapterAuthorityRecord* ar = authority_record(fence.adapter);
   if (!ar || !ar->has_authority) return AuthorityCheck{AuthorityVerdict::unknown, "no authority for reuse"};
-  const auto rit = residencies_.find(ar->instance.str());
-  if (rit != residencies_.end() && rit->second.ready) return AuthorityCheck{AuthorityVerdict::authorized, "reuse permitted: current and resident"};
+  if (check_resident(fence, true).authorized()) return AuthorityCheck{AuthorityVerdict::authorized, "reuse permitted: current and resident"};
   return AuthorityCheck{AuthorityVerdict::unknown, "reuse denied: not resident/ready"};
 }
 
 bool Fabric::exclusive_conflict(AdapterId id) const { return active_fence_ && active_fence_->adapter != id; }
 
-void Fabric::release_authority(AdapterId id) {
-  auto it = authority_.find(id.str());
-  if (it != authority_.end()) {
-    it->second.active = false;
-    it->second.has_authority = false;
-    it->second.lifecycle.set_state(LifecycleState::ready);
+void Fabric::end_activation(AdapterAuthorityRecord& ar, LifecycleState to) {
+  const std::string key = ar.adapter.str();
+  // The ended activation's attempt never activates again; a new activation brings its own.
+  if (auto at = current_attempt_.find(key); at != current_attempt_.end()) {
+    retired_attempts_.insert(key + "/" + at->second.str());
+    current_attempt_.erase(at);
   }
-  // The ended activation's attempt is over; a new activation brings its own.
-  current_attempt_.erase(id.str());
-  if (active_fence_ && active_fence_->adapter == id) active_fence_.reset();
+  if (active_fence_ && active_fence_->adapter == ar.adapter) active_fence_.reset();
+  ar.active = false;
+  ar.has_authority = false;
+  ar.lifecycle.set_state(to);
+}
+
+void Fabric::release_authority(AdapterId id) {
+  // Without an activation there is nothing to end: an invalidated adapter stays invalidated.
+  auto it = authority_.find(id.str());
+  if (it != authority_.end() && it->second.has_authority) end_activation(it->second, LifecycleState::ready);
 }
 
 void Fabric::release_capacity(ResidencyRecord& rec) {
@@ -226,16 +325,9 @@ InvalidationRecord Fabric::invalidate(AdapterId id, InvalidationTrigger trigger,
   const AdapterDescriptor* d = adapter(id);
   if (d) rec.prior_generation = d->generation;
   invalidation_log_.push_back(rec);
-  auto it = authority_.find(id.str());
-  if (it != authority_.end()) {
-    it->second.active = false;
-    it->second.has_authority = false;
-    if (it->second.lifecycle.state() != LifecycleState::invalidated)
-      it->second.lifecycle.set_state(LifecycleState::invalidated);
-  }
-  // The invalidated activation's attempt is over; the activation after a reload brings its own.
-  current_attempt_.erase(id.str());
-  if (active_fence_ && active_fence_->adapter == id) active_fence_.reset();
+  if (auto it = authority_.find(id.str()); it != authority_.end()) end_activation(it->second, LifecycleState::invalidated);
+  for (auto& kv : residencies_)
+    if (kv.second.adapter_id == id) { kv.second.ready = false; kv.second.stale = true; }
   return rec;
 }
 
@@ -246,7 +338,10 @@ bool Fabric::evict(AdapterInstanceId inst, std::string& reason) {
   if (it->second.pin_count > 0 || it->second.protected_) { reason = "protected or pinned"; return false; }
   // The instance that holds execution authority is not evicted.
   auto ar = authority_.find(it->second.adapter_id.str());
-  if (ar != authority_.end() && ar->second.has_authority && ar->second.instance == inst) { reason = "active"; return false; }
+  if (ar != authority_.end() && ar->second.instance == inst) {
+    if (ar->second.has_authority) { reason = "active"; return false; }
+    ar->second.lifecycle.set_state(LifecycleState::evicted);
+  }
   residencies_.erase(it);
   reason = "evicted";
   return true;
@@ -279,9 +374,16 @@ FabricSnapshot Fabric::snapshot() const {
 
 void Fabric::recover(const FabricSnapshot& s) {
   // The recovered coordinator is a new authority: fences issued before the restart are stale.
-  epoch_ = s.epoch.next();
-  next_adapter_gen_ = s.next_adapter_generation;
-  next_composition_gen_ = s.next_composition_generation;
+  // Nothing of the state before the recovery keeps authority or capacity.
+  epoch_ = std::max(epoch_, s.epoch).next();
+  next_adapter_gen_ = std::max({next_adapter_gen_, s.next_adapter_generation, AdapterGeneration{1}});
+  next_composition_gen_ = std::max({next_composition_gen_, s.next_composition_generation, CompositionGeneration{1}});
+  authority_.clear();
+  for (auto& kv : residencies_) release_capacity(kv.second);
+  residencies_.clear();
+  current_attempt_.clear();
+  retired_attempts_.clear();
+  active_fence_.reset();
   adapters_.clear();
   for (const auto& a : s.adapters) adapters_[a.id.str()] = a;
   compositions_.clear();
@@ -297,15 +399,10 @@ void Fabric::recover(const FabricSnapshot& s) {
 
 void Fabric::on_worker_down(WorkerId id) {
   for (auto& kv : authority_) {
-    if (kv.second.fence.worker == id) {
-      kv.second.active = false;
-      kv.second.has_authority = false;
-      kv.second.lifecycle.set_state(LifecycleState::invalidated);
-      current_attempt_.erase(kv.first);
-    }
+    if (kv.second.fence.worker == id) end_activation(kv.second, LifecycleState::invalidated);
   }
   for (auto& kv : residencies_) {
-    if (kv.second.worker == id) { kv.second.ready = false; release_capacity(kv.second); }
+    if (kv.second.worker == id) { kv.second.ready = false; kv.second.stale = true; release_capacity(kv.second); }
   }
   auto it = workers_.find(id.str());
   if (it != workers_.end()) it->second.connected = false;
@@ -314,16 +411,12 @@ void Fabric::on_worker_down(WorkerId id) {
 
 void Fabric::on_worker_restart(WorkerId id, WorkerBootId new_boot) {
   for (auto& kv : authority_) {
-    if (kv.second.fence.worker == id && kv.second.fence.boot != new_boot) {
-      kv.second.active = false;
-      kv.second.has_authority = false;
-      kv.second.lifecycle.set_state(LifecycleState::invalidated);
-      current_attempt_.erase(kv.first);
-    }
+    if (kv.second.fence.worker == id && kv.second.fence.boot != new_boot) end_activation(kv.second, LifecycleState::invalidated);
   }
   for (auto& kv : residencies_) {
     if (kv.second.worker == id && kv.second.boot != new_boot) {
       kv.second.ready = false;
+      kv.second.stale = true;
       kv.second.migration = MigrationState::none;
       release_capacity(kv.second);
     }

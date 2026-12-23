@@ -19,7 +19,10 @@ SOCKET raw(void* s) noexcept { return static_cast<SOCKET>(reinterpret_cast<std::
 void* tovoid(SOCKET s) noexcept { return reinterpret_cast<void*>(static_cast<std::uintptr_t>(s)); }
 }  // namespace
 
-void tcp_global_init() { static bool inited = false; if (!inited) { WSADATA d; WSAStartup(MAKEWORD(2, 2), &d); inited = true; } }
+void tcp_global_init() {
+  static const int started = [] { WSADATA d; return WSAStartup(MAKEWORD(2, 2), &d); }();
+  (void)started;
+}
 void tcp_global_cleanup() { WSACleanup(); }
 
 TcpSocket::~TcpSocket() { close(); }
@@ -48,6 +51,7 @@ bool TcpSocket::connect(const std::string& host, std::uint16_t port) {
     closesocket(s);
     return false;
   }
+  close();
   socket_ = tovoid(s);
   return true;
 }
@@ -56,8 +60,13 @@ bool TcpSocket::bind_listen(std::uint16_t port) {
   tcp_global_init();
   SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (s == INVALID_SOCKET) return false;
-  BOOL reuse = TRUE;
-  setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+  // The port belongs to this listener alone: with SO_REUSEADDR a second
+  // coordinator could bind it too and take part of the connections.
+  BOOL exclusive = TRUE;
+  if (setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive)) == SOCKET_ERROR) {
+    closesocket(s);
+    return false;
+  }
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_addr.s_addr = INADDR_ANY;

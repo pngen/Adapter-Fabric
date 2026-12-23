@@ -16,4 +16,14 @@ AF_TEST_CASE(cuda_real_proof) {
   AF_CHECK_EQ(r, 0);
 }
 
+AF_TEST_CASE(cuda_undersized_weights_are_refused) {
+  namespace cu = adapter_fabric::cuda;
+  if (!cu::available()) return;
+  auto in = cu::allocate(16 * 32 * 4), out = cu::allocate(16 * 32 * 4), up = cu::allocate(4 * 32 * 4), down = cu::allocate(16 * 4 * 4);
+  AF_CHECK(cu::apply_lora(in, up, down, out, 16, 32, 4, 1.0f));
+  AF_CHECK(!cu::apply_lora(in, up, down, out, 16, 32, 8, 1.0f));
+  AF_CHECK(!cu::apply_lora(in, up, down, out, -1, 32, 4, 1.0f));
+  cu::release(in); cu::release(out); cu::release(up); cu::release(down);
+}
+
 AF_TEST_MAIN

@@ -39,8 +39,9 @@ bool download(const DeviceBuffer& buf, void* host, std::size_t bytes) {
 bool apply_lora(const DeviceBuffer& input, const DeviceBuffer& wup, const DeviceBuffer& wdown,
                 DeviceBuffer& output, int M, int N, int R, float scale) {
   if (!input.valid() || !wup.valid() || !wdown.valid() || !output.valid()) return false;
-  const std::size_t need = static_cast<std::size_t>(M) * static_cast<std::size_t>(N) * sizeof(float);
-  if (output.bytes() < need || input.bytes() < need) return false;
+  if (M <= 0 || N <= 0 || R <= 0) return false;
+  auto need = [](int rows, int cols) { return static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols) * sizeof(float); };
+  if (output.bytes() < need(M, N) || input.bytes() < need(M, N) || wup.bytes() < need(R, N) || wdown.bytes() < need(M, R)) return false;
   return detail::lora_run(static_cast<const float*>(input.ptr()),
                           static_cast<const float*>(wup.ptr()),
                           static_cast<const float*>(wdown.ptr()),

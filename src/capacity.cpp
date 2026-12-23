@@ -16,35 +16,42 @@ CapacityAccountant::CapacityAccountant(std::map<ResidencyLocation, std::uint64_t
 }
 
 void CapacityAccountant::reserve(ResidencyLocation loc, std::uint64_t bytes, const std::string& owner) {
-  auto& held = held_[{loc, owner}];
-  if (held != 0) {
+  const auto existing = held_.find({loc, owner});
+  if (existing != held_.end() && existing->second != 0) {
     throw Error(ErrorCode::double_reservation, "double reservation for " + owner + " in " + to_string(loc));
   }
-  if (bytes > limit(loc) - used(loc)) {
+  if (bytes > free(loc)) {
     throw Error(ErrorCode::capacity_overcommit, std::string("overcommit in ") + to_string(loc));
   }
-  held = bytes;
+  if (bytes == 0) return;
+  held_[{loc, owner}] = bytes;
   used_[loc] += bytes;
 }
 
 void CapacityAccountant::release(ResidencyLocation loc, std::uint64_t bytes, const std::string& owner) {
-  auto& held = held_[{loc, owner}];
-  if (held == 0) {
+  const auto it = held_.find({loc, owner});
+  if (it == held_.end() || it->second == 0) {
     throw Error(ErrorCode::double_release, "double release for " + owner + " in " + to_string(loc));
   }
+  auto& held = it->second;
   if (bytes > held) {
     throw Error(ErrorCode::capacity_underflow, "release exceeds reservation for " + owner + " in " + to_string(loc));
   }
   held -= bytes;
   used_[loc] -= bytes;
+  if (held == 0) held_.erase(it);
 }
 
 void CapacityAccountant::adjust(ResidencyLocation loc, std::int64_t delta, const std::string& owner) {
-  if (delta >= 0) {
-    reserve(loc, static_cast<std::uint64_t>(delta), owner);
-  } else {
-    release(loc, static_cast<std::uint64_t>(-delta), owner);
+  if (delta < 0) {
+    release(loc, 0 - static_cast<std::uint64_t>(delta), owner);
+    return;
   }
+  const auto more = static_cast<std::uint64_t>(delta);
+  if (more > free(loc)) throw Error(ErrorCode::capacity_overcommit, std::string("overcommit in ") + to_string(loc));
+  if (more == 0) return;
+  held_[{loc, owner}] += more;
+  used_[loc] += more;
 }
 
 std::uint64_t CapacityAccountant::used(ResidencyLocation loc) const {

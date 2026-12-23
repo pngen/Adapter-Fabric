@@ -43,7 +43,9 @@ class Uuid {
     u.bytes_[8] = static_cast<std::uint8_t>((u.bytes_[8] & 0x3F) | 0x80);  // variant
     return u;
   }
-  static Uuid generate() noexcept { return generate(Rng::instance()); }
+  // A fresh identity from the system's random source. It differs between
+  // processes and may be called from several threads.
+  static Uuid generate() noexcept;
 
   const std::array<std::uint8_t, 16>& bytes() const noexcept { return bytes_; }
   std::array<std::uint8_t, 16>& bytes() noexcept { return bytes_; }

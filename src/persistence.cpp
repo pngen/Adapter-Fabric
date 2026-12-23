@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <set>
 
 namespace adapter_fabric {
@@ -54,6 +55,13 @@ void BinReader::expect_end(std::size_t expected) {
 
 // ---- snapshot codecs ----
 namespace {
+constexpr std::uint32_t kMaxCount = 100000;
+// Writes a count the reader accepts, so what is saved can be recovered.
+void write_count(BinWriter& w, std::size_t n, std::uint32_t max = kMaxCount) {
+  if (n > max) throw Error(ErrorCode::invalid_argument, "too many entries to serialize");
+  w.u32(static_cast<std::uint32_t>(n));
+}
+
 Uuid read_uuid(BinReader& r) { auto v = r.bytes(16); std::array<std::uint8_t, 16> a{}; for (std::size_t i = 0; i < 16; ++i) a[i] = v[i]; return Uuid{a}; }
 
 void write_desc(BinWriter& w, const AdapterDescriptor& d) {
@@ -63,17 +71,17 @@ void write_desc(BinWriter& w, const AdapterDescriptor& d) {
   w.u8(static_cast<std::uint8_t>(d.kind));
   w.string(d.name);
   wu(d.base_model.uuid()); wu(d.base_model_revision.uuid());
-  w.u32(static_cast<std::uint32_t>(d.targets.size()));
-  for (const auto& t : d.targets) { w.string(t.name); w.u32(t.in_features); w.u32(t.out_features); w.u32(static_cast<std::uint32_t>(t.shape.size())); for (auto x : t.shape) w.u32(x); }
+  write_count(w, d.targets.size());
+  for (const auto& t : d.targets) { w.string(t.name); w.u32(t.in_features); w.u32(t.out_features); write_count(w, t.shape.size(), 64); for (auto x : t.shape) w.u32(x); }
   w.u32(d.rank);
   w.u8(static_cast<std::uint8_t>(d.dtype));
   w.u64(d.param_count); w.u64(d.param_bytes); w.u64(d.memory_bytes);
   w.string(d.format); w.u32(d.format_version);
-  w.u32(static_cast<std::uint32_t>(d.dependencies.size()));
+  write_count(w, d.dependencies.size());
   for (const auto& x : d.dependencies) { w.string(x.name); w.string(x.version); w.string(x.requirement); }
-  w.u32(static_cast<std::uint32_t>(d.capabilities.size()));
+  write_count(w, d.capabilities.size());
   for (const auto& x : d.capabilities) { w.string(x.name); w.string(x.value); w.u8(x.required ? 1 : 0); }
-  w.u32(static_cast<std::uint32_t>(d.constraints.size()));
+  write_count(w, d.constraints.size());
   for (const auto& x : d.constraints) { w.string(x.key); w.string(x.value); }
   w.string(d.provenance.source); w.string(d.provenance.author); w.string(d.provenance.timestamp);
   w.string(d.provenance.origin_digest); w.string(d.provenance.notes);
@@ -146,13 +154,13 @@ std::vector<std::uint8_t> serialize_snapshot(const FabricSnapshot& s) {
   write_gen(w, s.epoch);
   write_gen(w, s.next_adapter_generation);
   write_gen(w, s.next_composition_generation);
-  w.u32(static_cast<std::uint32_t>(s.adapters.size()));
+  write_count(w, s.adapters.size());
   for (const auto& a : s.adapters) write_desc(w, a);
-  w.u32(static_cast<std::uint32_t>(s.compositions.size()));
+  write_count(w, s.compositions.size());
   for (const auto& c : s.compositions) {
     auto wu = [&](const Uuid& u){ const auto& b = u.bytes(); w.bytes(b.data(), b.size()); };
     wu(c.id.uuid());
-    w.u32(static_cast<std::uint32_t>(c.members.size()));
+    write_count(w, c.members.size());
     for (const auto& m : c.members) { wu(m.adapter_id.uuid()); wu(m.revision.uuid()); write_gen(w, m.generation); w.u64(m.memory_bytes); w.u8(static_cast<std::uint8_t>(m.kind)); }
     write_gen(w, c.generation);
     wu(c.base_model.uuid()); wu(c.base_model_revision.uuid());
@@ -161,16 +169,16 @@ std::vector<std::uint8_t> serialize_snapshot(const FabricSnapshot& s) {
     w.string(c.digest); w.string(c.validation_summary);
     w.u8(c.is_valid ? 1 : 0);
   }
-  w.u32(static_cast<std::uint32_t>(s.workers.size()));
+  write_count(w, s.workers.size());
   for (const auto& wk : s.workers) {
     auto wu = [&](const Uuid& u){ const auto& b = u.bytes(); w.bytes(b.data(), b.size()); };
     wu(wk.id.uuid()); wu(wk.boot.uuid()); w.string(wk.address);
     wu(wk.node.uuid()); wu(wk.device.uuid());
     w.u8(wk.connected ? 1 : 0); write_gen(w, wk.epoch);
-    w.u32(static_cast<std::uint32_t>(wk.capabilities.size()));
+    write_count(w, wk.capabilities.size());
     for (const auto& cap : wk.capabilities) { w.string(cap.name); w.string(cap.value); }
     w.u64(wk.device_memory_bytes);
-    w.u32(static_cast<std::uint32_t>(wk.local_adapters.size()));
+    write_count(w, wk.local_adapters.size());
     for (const auto& id : wk.local_adapters) wu(id.uuid());
   }
   return w.finish();
@@ -185,8 +193,18 @@ FabricSnapshot deserialize_snapshot(std::span<const std::uint8_t> bytes) {
   s.next_adapter_generation = read_gen<gen::adapter>(r);
   s.next_composition_generation = read_gen<gen::composition>(r);
   std::set<std::string> ids, comps, workers;
+  // A generation that cannot advance any more would be handed out twice.
+  constexpr std::uint64_t kLast = std::numeric_limits<std::uint64_t>::max();
+  if (s.epoch.value() == kLast || s.next_adapter_generation.value() == kLast || s.next_composition_generation.value() == kLast)
+    throw Error(ErrorCode::invalid_generation_value, "generation out of range");
+  std::map<std::string, const AdapterDescriptor*> known;
   std::uint32_t na = r.u32(); if (na > 100000) throw Error(ErrorCode::malformed, "adapter count too large");
-  for (std::uint32_t i = 0; i < na; ++i) { auto d = read_desc(r); if (!ids.insert(d.id.str()).second) throw Error(ErrorCode::duplicate, "duplicate adapter id"); s.adapters.push_back(std::move(d)); }
+  for (std::uint32_t i = 0; i < na; ++i) { auto d = read_desc(r); if (!ids.insert(d.id.str()).second) throw Error(ErrorCode::duplicate, "duplicate adapter id");
+    if (d.id.is_nil() || d.base_model.is_nil() || d.base_model_revision.is_nil()) throw Error(ErrorCode::invalid_identity, "nil identity in adapter");
+    if (d.memory_bytes == 0 || d.artifact_digest.empty()) throw Error(ErrorCode::corrupt, "impossible adapter state");
+    if (d.generation >= s.next_adapter_generation) throw Error(ErrorCode::invalid_generation_value, "adapter generation not issued yet");
+    s.adapters.push_back(std::move(d)); }
+  for (const auto& a : s.adapters) known[a.id.str()] = &a;
   std::uint32_t nc = r.u32(); if (nc > 100000) throw Error(ErrorCode::malformed, "composition count too large");
   for (std::uint32_t i = 0; i < nc; ++i) {
     Composition c; c.id = CompositionId{read_uuid(r)};
@@ -195,7 +213,11 @@ FabricSnapshot deserialize_snapshot(std::span<const std::uint8_t> bytes) {
     for (std::uint32_t j = 0; j < nm; ++j) {
       CompositionMember m; m.adapter_id = AdapterId{read_uuid(r)}; m.revision = AdapterRevisionId{read_uuid(r)};
       m.generation = read_gen<gen::adapter>(r); if (m.generation.is_none()) throw Error(ErrorCode::invalid_generation_value, "member generation none");
-      m.memory_bytes = r.u64(); m.kind = static_cast<AdapterKind>(r.u8()); total += m.memory_bytes;
+      m.memory_bytes = r.u64(); m.kind = static_cast<AdapterKind>(r.u8());
+      if (!is_kind_ok(m.kind)) throw Error(ErrorCode::invalid_enum, "invalid member kind");
+      if (m.memory_bytes > std::numeric_limits<std::uint64_t>::max() - total) throw Error(ErrorCode::integer_overflow, "composition memory overflows");
+      total += m.memory_bytes;
+      for (const auto& other : c.members) if (other.adapter_id == m.adapter_id) throw Error(ErrorCode::invalid_composition, "duplicate composition member");
       c.members.push_back(std::move(m));
     }
     if (c.members.empty()) throw Error(ErrorCode::invalid_composition, "empty composition");
@@ -205,6 +227,15 @@ FabricSnapshot deserialize_snapshot(std::span<const std::uint8_t> bytes) {
     c.is_valid = r.u8() != 0;
     if (c.total_memory_bytes != total) throw Error(ErrorCode::invalid_composition, "composition memory accounting mismatch");
     if (CompositionBuilder::compute_digest(c.members, c.policy) != c.digest) throw Error(ErrorCode::invalid_composition, "composition digest mismatch");
+    if (c.id.is_nil()) throw Error(ErrorCode::invalid_identity, "nil composition id");
+    if (c.generation >= s.next_composition_generation) throw Error(ErrorCode::invalid_generation_value, "composition generation not issued yet");
+    for (const auto& m : c.members) {
+      const auto k = known.find(m.adapter_id.str());
+      if (k == known.end() || m.generation > k->second->generation) throw Error(ErrorCode::invalid_composition, "unknown composition member");
+      if (m.generation == k->second->generation &&
+          (k->second->base_model != c.base_model || k->second->base_model_revision != c.base_model_revision))
+        throw Error(ErrorCode::invalid_composition, "composition member targets another base model");
+    }
     if (!comps.insert(c.id.str()).second) throw Error(ErrorCode::duplicate, "duplicate composition id");
     s.compositions.push_back(std::move(c));
   }
@@ -217,6 +248,7 @@ FabricSnapshot deserialize_snapshot(std::span<const std::uint8_t> bytes) {
     wk.device_memory_bytes = r.u64();
     std::uint32_t nla = r.u32(); if (nla > 100000) throw Error(ErrorCode::malformed, "local adapter count too large");
     for (std::uint32_t j = 0; j < nla; ++j) wk.local_adapters.push_back(AdapterId{read_uuid(r)});
+    if (wk.id.is_nil()) throw Error(ErrorCode::invalid_identity, "nil worker id");
     if (!workers.insert(wk.id.str()).second) throw Error(ErrorCode::duplicate, "duplicate worker id");
     s.workers.push_back(std::move(wk));
   }
